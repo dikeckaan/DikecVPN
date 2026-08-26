@@ -6,3 +6,9 @@ build/
 Pods/
 *.xcuserdatad
 local.properties
+
+# Android
+platform/android/app/libs/
+platform/android/.gradle/
+platform/android/app/build/
+platform/android/build/
