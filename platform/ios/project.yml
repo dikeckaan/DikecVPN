@@ -1,0 +1,85 @@
+name: DikecVPN
+options:
+  bundleIdPrefix: com.kaandikec.dikecvpn
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    FRAMEWORK_SEARCH_PATHS: "$(PROJECT_DIR)/Frameworks"
+    GENERATE_INFOPLIST_FILE: NO
+
+targets:
+  DikecVPN:
+    type: application
+    platform: iOS
+    sources:
+      - path: DikecVPN
+        excludes:
+          - "Info.plist"
+          - "DikecVPN.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kaandikec.dikecvpn
+        PRODUCT_NAME: DikecVPN
+        INFOPLIST_FILE: DikecVPN/Info.plist
+        CODE_SIGN_ENTITLEMENTS: DikecVPN/DikecVPN.entitlements
+    dependencies:
+      - target: PacketTunnel
+        embed: true
+
+  PacketTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PacketTunnel
+        excludes:
+          - "Info.plist"
+          - "PacketTunnel.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kaandikec.dikecvpn.PacketTunnel
+        PRODUCT_NAME: PacketTunnel
+        INFOPLIST_FILE: PacketTunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+    dependencies:
+      - framework: Frameworks/Dikeccore.xcframework
+        embed: true
+        codeSign: true
+
+  PacketTunnelTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PacketTunnelTests
+    settings:
+      base:
+        PRODUCT_NAME: PacketTunnelTests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/PacketTunnel.appex/PacketTunnel"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: PacketTunnel
+
+schemes:
+  DikecVPN:
+    build:
+      targets:
+        DikecVPN: all
+    test:
+      targets:
+        - PacketTunnelTests
+  PacketTunnel:
+    build:
+      targets:
+        PacketTunnel: all
+    test:
+      targets:
+        - PacketTunnelTests

@@ -12,3 +12,8 @@ platform/android/app/libs/
 platform/android/.gradle/
 platform/android/app/build/
 platform/android/build/
+
+# iOS
+platform/ios/Frameworks/
+platform/ios/DikecVPN.xcodeproj/
+platform/ios/build/
