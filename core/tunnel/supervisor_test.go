@@ -17,16 +17,29 @@ type fakeAdapter struct {
 	stopCalls  int
 	lastCfg    protocol.Config
 	startErr   error
+	// onStart, her Start çağrısında (mu tutulmadan) mevcut çağrı sayısıyla
+	// çağrılır. Testlerin, doRestart'ın ikinci Start çağrısını istedikleri
+	// an serbest bırakana kadar bloklamasını sağlar — zamanlamaya
+	// güvenmeden restarting bayrağının true kaldığı pencereyi gözlemlenebilir
+	// kılar.
+	onStart func(n int)
 }
 
 func (f *fakeAdapter) Name() string { return "fake" }
 
 func (f *fakeAdapter) Start(_ context.Context, cfg protocol.Config) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.startCalls++
+	n := f.startCalls
 	f.lastCfg = cfg
-	return f.startErr
+	err := f.startErr
+	hook := f.onStart
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook(n)
+	}
+	return err
 }
 
 func (f *fakeAdapter) Stop() error {
@@ -52,6 +65,12 @@ func (f *fakeAdapter) cfg() protocol.Config {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.lastCfg
+}
+
+func (f *fakeAdapter) setOnStart(hook func(n int)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onStart = hook
 }
 
 // newTestSupervisor, her çağrıda aynı fake adaptörü döndüren bir supervisor kurar.
@@ -128,20 +147,42 @@ func TestOnRestartRebuildsAdapterPreservingTunFD(t *testing.T) {
 }
 
 // Watchdog art arda tetiklerse tek bir yeniden doğuş olmalı.
+//
+// Zamanlamaya güvenmemek için: fake adaptörün yeniden doğuşa ait ikinci
+// Start çağrısını (n==2) elle serbest bırakılana kadar bloklarız. Bu süre
+// boyunca restarting bayrağı kesinlikle true kalır, dolayısıyla 10 eşzamanlı
+// OnRestart() çağrısının dokuzunun CompareAndSwap'i — zamanlama ne olursa
+// olsun — başarısız olmak zorundadır.
 func TestConcurrentOnRestartCollapsesToOne(t *testing.T) {
 	s, fa, _ := newTestSupervisor()
 	s.Start(context.Background(), protocol.Config{Kind: "fake", TunFD: 42})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fa.setOnStart(func(n int) {
+		if n == 2 {
+			close(entered)
+			<-release
+		}
+	})
 
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() { defer wg.Done(); s.OnRestart() }()
 	}
+	// Tüm tetikleyiciler CompareAndSwap denemesini bitirene kadar bekle.
+	// doRestart bu sırada ikinci Start çağrısında bloklu olduğundan
+	// restarting hâlâ true'dur; hiçbiri yeni bir yeniden doğuş başlatamaz.
 	wg.Wait()
+
+	// Yeniden doğuşun gerçekten ikinci Start'a ulaştığını doğrula, sonra
+	// serbest bırak.
+	<-entered
+	close(release)
+
 	waitForRestarts(t, s, 1)
 
-	// Kısa bir bekleme: ikinci bir yeniden doğuş kaçak olarak başlarsa yakalanır.
-	time.Sleep(100 * time.Millisecond)
 	if got := s.Restarts(); got != 1 {
 		t.Fatalf("Restarts() = %d, beklenen 1", got)
 	}

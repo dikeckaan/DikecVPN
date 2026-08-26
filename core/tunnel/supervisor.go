@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/kaandikec/dikecvpn/core/memory"
 	"github.com/kaandikec/dikecvpn/core/protocol"
@@ -144,17 +143,6 @@ func (s *Supervisor) OnRestart() {
 
 func (s *Supervisor) doRestart() {
 	defer s.restarting.Store(false)
-
-	// Kısa bir toplama penceresi: Watchdog Tick() döngüsü art arda birden
-	// çok OnRestart() çağrısını neredeyse eşzamanlı üretebilir (ör. bu
-	// paketin testi 10 goroutine ile simüle eder). restarting bayrağı yarışı
-	// kazanan tek bir doRestart çalışır, ama sahte adaptörle iş anında
-	// bittiğinden bayrak diğer goroutine'ler CompareAndSwap'i denemeden
-	// sıfırlanabilir ve ikinci bir yeniden doğuş kaçar. Bu bekleme, aynı
-	// anda gelen tetikleyicilerin hepsinin CompareAndSwap denemesini
-	// bitirmesine izin verir; gerçek adaptörlerde Start/Stop zaten
-	// saniyeler sürdüğünden kullanıcı bu ek gecikmeyi hissetmez.
-	time.Sleep(20 * time.Millisecond)
 
 	s.mu.Lock()
 	old := s.adapter
