@@ -128,9 +128,16 @@ func (w *Watchdog) Tick() Level {
 	current := w.level
 
 	if target > current {
-		// Yükseliş: aradaki her seviyenin eylemi sırayla tetiklenir.
+		// Yükseliş: aradaki her seviyenin eylemi sırayla tetiklenecek.
+		// Hangi seviyelerin tetikleneceğini burada, kilit tutulurken
+		// topluyoruz; asıl çağrılar kilit bırakıldıktan SONRA yapılır (aşağı
+		// bakın) — OnReclaim gibi eylemler onlarca-yüzlerce ms sürebilir
+		// (ör. debug.FreeOSMemory ile durdur-dünyayı GC) ve bunu w.mu
+		// tutarken yapmak, watchdog'un bir sonraki Tick()'ini tam da bellek
+		// en kısıtlı olduğu anda geciktirir.
+		var toFire []Level
 		for l := current + 1; l <= target; l++ {
-			w.fire(l)
+			toFire = append(toFire, l)
 		}
 		if target == LevelRestart {
 			// Yeniden doğuş belleği boşaltır; temiz sayfadan devam et.
@@ -138,10 +145,14 @@ func (w *Watchdog) Tick() Level {
 		} else {
 			w.level = target
 		}
+		w.mu.Unlock()
+
+		for _, l := range toFire {
+			w.fire(l)
+		}
 		// Tick, gerçekleşen en yüksek olayı döner (target), watchdog'un
 		// restart sonrası sıfırladığı iç seviyeyi değil — çağıran "ne oldu"
 		// bilmek ister, Level() ise "şimdi ne durumdayız" sorusuna cevap verir.
-		w.mu.Unlock()
 		return target
 	}
 
@@ -159,8 +170,10 @@ func (w *Watchdog) Tick() Level {
 	return result
 }
 
-// fire, tek bir seviyenin eylemini çalıştırır. w.mu tutulurken çağrılır;
-// handler uygulaması bu yüzden bloklamayan olmalıdır (Supervisor bunu sağlar).
+// fire, tek bir seviyenin eylemini çalıştırır. w.mu tutulmadan çağrılır: bu
+// sayede OnReclaim gibi uzun sürebilecek eylemler watchdog'un bir sonraki
+// Tick()'ini bloklamaz. Durum güncellemesi (w.level) her zaman kilit
+// tutulurken, fire() çağrılmadan önce yapılmış olur.
 func (w *Watchdog) fire(l Level) {
 	switch l {
 	case LevelReclaim:
