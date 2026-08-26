@@ -25,6 +25,11 @@ type tunDevice = tun.Device
 // ErrNotRunning, çalışmayan bir adaptörde durum sorulduğunda döner.
 var ErrNotRunning = errors.New("wireguard: tünel çalışmıyor")
 
+// ErrStartCancelled, bir Start çağrısı tamamlanmadan Stop (ya da başka bir
+// Start) tarafından geçersiz kılındığında döner. Çağıran bunu gerçek bir
+// kurulum hatasından ayırt edebilir.
+var ErrStartCancelled = errors.New("wireguard: başlatma iptal edildi")
+
 func init() {
 	protocol.Register("wireguard", func() protocol.Adapter { return New() })
 }
@@ -37,6 +42,13 @@ type Adapter struct {
 	cfg    Config
 	logw   io.Writer
 	tunFac func(fd, mtu int) (tunDevice, error)
+
+	// gen, her Start çağrısının ait olduğu "kuşaktır". Stop ya da yeni bir
+	// Start bunu artırarak devam eden bir Start'ı geçersiz kılar; Start,
+	// cihazı yayınlamadan hemen önce kendi kuşağının hâlâ güncel olup
+	// olmadığını kontrol eder. Böylece Stop() Start ile yarışıp "durduruldu"
+	// derken arka planda tünelin canlı kalması engellenir (spec Bölüm 4).
+	gen uint64
 
 	policy KeepalivePolicy
 	// screenOn ve lastTrafficUnix atomik okunur; keepalive döngüsü
@@ -102,6 +114,10 @@ func (a *Adapter) Start(ctx context.Context, pcfg protocol.Config) error {
 		return fmt.Errorf("wireguard: zaten %s durumunda", a.state)
 	}
 	a.state = protocol.StateStarting
+	// Bu Start'ın kuşağını kaydet: bundan sonra araya giren bir Stop ya da
+	// başka bir Start gen'i artırır, biz de yayınlama anında bunu fark ederiz.
+	a.gen++
+	myGen := a.gen
 	tunFac := a.tunFac
 	logw := a.logw
 	a.mu.Unlock()
@@ -116,7 +132,7 @@ func (a *Adapter) Start(ctx context.Context, pcfg protocol.Config) error {
 
 	tunDev, err := tunFac(pcfg.TunFD, mtu)
 	if err != nil {
-		a.setState(protocol.StateStopped)
+		a.setStateIfCurrent(myGen, protocol.StateStopped)
 		return fmt.Errorf("wireguard: TUN oluşturulamadı: %w", err)
 	}
 
@@ -134,23 +150,33 @@ func (a *Adapter) Start(ctx context.Context, pcfg protocol.Config) error {
 	uapi, err := cfg.UAPI()
 	if err != nil {
 		dev.Close()
-		a.setState(protocol.StateStopped)
+		a.setStateIfCurrent(myGen, protocol.StateStopped)
 		return err
 	}
 	if err := dev.IpcSet(uapi); err != nil {
 		dev.Close()
-		a.setState(protocol.StateStopped)
+		a.setStateIfCurrent(myGen, protocol.StateStopped)
 		return fmt.Errorf("wireguard: yapılandırma uygulanamadı: %w", err)
 	}
 	if err := dev.Up(); err != nil {
 		dev.Close()
-		a.setState(protocol.StateStopped)
+		a.setStateIfCurrent(myGen, protocol.StateStopped)
 		return fmt.Errorf("wireguard: cihaz açılamadı: %w", err)
 	}
 
 	kctx, cancel := context.WithCancel(context.Background())
 
 	a.mu.Lock()
+	if a.gen != myGen {
+		// Start tamamlanmadan Stop (ya da başka bir Start) araya girdi.
+		// Bu çağrının kurduğu cihazı ASLA yayınlama — sessizce kapat ve
+		// iptal edildiğini bildir. Aksi hâlde çağıran "durduruldu" sanırken
+		// tünel arka planda canlı kalır (bkz. Kritik bulgu 2).
+		a.mu.Unlock()
+		cancel()
+		dev.Close()
+		return ErrStartCancelled
+	}
 	a.dev = dev
 	a.cfg = cfg
 	a.state = protocol.StateRunning
@@ -169,9 +195,24 @@ func (a *Adapter) setState(s protocol.State) {
 	a.mu.Unlock()
 }
 
+// setStateIfCurrent, yalnızca çağıranın kuşağı hâlâ güncelse durumu değiştirir.
+// Bu sayede geçersiz kılınmış (superseded) bir Start'ın hata yolu, kendisinden
+// sonra başlamış yeni bir Start'ın durumunu ezmez.
+func (a *Adapter) setStateIfCurrent(gen uint64, s protocol.State) {
+	a.mu.Lock()
+	if a.gen == gen {
+		a.state = s
+	}
+	a.mu.Unlock()
+}
+
 // Stop, tüneli kapatır. İdempotenttir.
 func (a *Adapter) Stop() error {
 	a.mu.Lock()
+	// Kuşağı koşulsuz artır: hâlâ devam eden (henüz a.dev'i yayınlamamış)
+	// bir Start varsa onu geçersiz kılar; o Start yayınlama anında bunu
+	// görüp kendi kurduğu cihazı sessizce kapatıp temizlenir.
+	a.gen++
 	dev := a.dev
 	cancel := a.cancelKeepalive
 	a.dev = nil
