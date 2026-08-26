@@ -1,5 +1,8 @@
 import NetworkExtension
 import Dikeccore
+import os
+
+private let logger = Logger(subsystem: "com.kaandikec.dikecvpn", category: "tunnel")
 
 /// Tünelin iOS tarafındaki ince kabuğu. Paket işleme yapmaz —
 /// ağ ayarlarını uygular ve tun dosya tanıtıcısını Go çekirdeğine verir.
@@ -15,19 +18,24 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // Bellek probe'u çekirdek başlamadan ÖNCE enjekte edilmeli;
         // watchdog aksi halde yerleşik tahmine düşer (spec Bölüm 4, Katman 2).
         DikeccoreSetMemoryProbe(probe)
+        logger.info("bellek probe'u enjekte edildi, ilk okuma: \(self.probe.availableBytes(), privacy: .public) bayt")
 
         let settings = try TunnelNetworkSettingsBuilder.build(from: configJSON)
         try await setTunnelNetworkSettings(settings)
 
         guard let fd = tunnelFileDescriptor() else {
+            logger.error("tun dosya tanıtıcısı bulunamadı")
             throw TunnelError.tunnelDescriptorNotFound
         }
+        logger.info("tun dosya tanıtıcısı bulundu: fd=\(fd, privacy: .public)")
 
         var error: NSError?
         DikeccoreStart(configJSON, Int(fd), &error)
         if let error {
+            logger.error("DikeccoreStart başarısız: \(error.localizedDescription, privacy: .public)")
             throw error
         }
+        logger.info("DikeccoreStart başarılı")
 
         DikeccoreSetScreenState(true)
     }
@@ -35,6 +43,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason) async {
         var error: NSError?
         DikeccoreStop(&error)
+        if let error {
+            logger.error("DikeccoreStop başarısız: \(error.localizedDescription, privacy: .public)")
+        } else {
+            logger.info("DikeccoreStop başarılı")
+        }
     }
 
     /// Ana uygulama, istatistikleri bu kanaldan okur. IPC koparsa tünel
@@ -73,7 +86,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     /// olayı kaydediyoruz ki Adım 7'deki doğrulama ölçülebilsin.
     override var reasserting: Bool {
         didSet {
-            NSLog("[DikecVPN] reasserting=\(reasserting) — tünel korunuyor")
+            logger.info("[DikecVPN] reasserting=\(self.reasserting, privacy: .public) — tünel korunuyor")
         }
     }
 
@@ -89,4 +102,21 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 enum TunnelError: Error {
     case missingConfiguration
     case tunnelDescriptorNotFound
+    case noUsableAddress(field: String)
+    case invalidPrefix(String)
+}
+
+extension TunnelError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .missingConfiguration:
+            return "Yapılandırma eksik veya çözümlenemedi."
+        case .tunnelDescriptorNotFound:
+            return "Tün arayüzünün dosya tanıtıcısı bulunamadı."
+        case .noUsableAddress(let field):
+            return "\(field) alanındaki hiçbir girdi kullanılabilir bir IPv4 adresi üretmedi."
+        case .invalidPrefix(let raw):
+            return "\"\(raw)\" geçersiz bir prefix uzunluğu içeriyor (0-32 aralığında olmalı)."
+        }
+    }
 }
