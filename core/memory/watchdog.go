@@ -67,11 +67,11 @@ type Handler interface {
 
 // Watchdog, kalan belleği izler ve eşik aşımlarında kademeli müdahale eder.
 type Watchdog struct {
-	mu     sync.Mutex
-	probe  Probe
-	thr    Thresholds
-	h      Handler
-	level  Level
+	mu    sync.Mutex
+	probe Probe
+	thr   Thresholds
+	h     Handler
+	level Level
 }
 
 func NewWatchdog(p Probe, t Thresholds, h Handler) *Watchdog {
