@@ -2,13 +2,27 @@
 
 package wireguard
 
-import "golang.zx2c4.com/wireguard/tun"
+import (
+	"fmt"
+
+	"golang.org/x/sys/unix"
+	"golang.zx2c4.com/wireguard/tun"
+)
 
 // defaultTUNFactory, Android'de VpnService'in verdiği dosya tanıtıcısından
-// bir TUN cihazı kurar. FD'nin sahipliği wireguard-go'ya geçer.
+// bir TUN cihazı kurar.
+//
+// FD KOPYALANIR — sahiplik wireguard-go'ya GEÇMEZ. Ayrıntı için
+// tun_darwin.go'daki açıklamaya bak.
 func defaultTUNFactory(fd, mtu int) (tunDevice, error) {
-	dev, _, err := tun.CreateUnmonitoredTUNFromFD(fd)
+	dup, err := unix.Dup(fd)
 	if err != nil {
+		return nil, fmt.Errorf("wireguard: tun tanıtıcısı kopyalanamadı: %w", err)
+	}
+
+	dev, _, err := tun.CreateUnmonitoredTUNFromFD(dup)
+	if err != nil {
+		unix.Close(dup) // kopyayı sızdırma
 		return nil, err
 	}
 	return dev, nil
