@@ -31,6 +31,7 @@ class DikecVpnService : VpnService() {
 
     private var tunInterface: ParcelFileDescriptor? = null
     private var screenReceiver: ScreenStateReceiver? = null
+    private var networkMonitor: NetworkMonitor? = null
 
     // Dikeccore.start() başarıyla tamamlandığında true olur; stopTunnel()'ın
     // Dikeccore.stop()'u yalnızca gerçekten başlamış bir çekirdek için ve
@@ -146,11 +147,18 @@ class DikecVpnService : VpnService() {
         tunnelActive = true
 
         screenReceiver = ScreenStateReceiver().also { it.register(this) }
+        networkMonitor = NetworkMonitor { network ->
+            // Tüneli yeniden kurmuyoruz; yalnızca alttaki ağı bildiriyoruz.
+            setUnderlyingNetworks(if (network != null) arrayOf(network) else null)
+        }.also { it.start(this) }
     }
 
     private fun stopTunnel() {
         screenReceiver?.unregister(this)
         screenReceiver = null
+
+        networkMonitor?.stop(this)
+        networkMonitor = null
 
         if (tunnelActive) {
             tunnelActive = false

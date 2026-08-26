@@ -68,6 +68,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         DikeccoreSetScreenState(true)
     }
 
+    /// Sistem, tünelin yeniden değerlendirilmesi gerektiğinde bunu çağırır —
+    /// tipik olarak ağ yolu değiştiğinde. Tüneli YENİDEN KURMUYORUZ; yalnızca
+    /// olayı kaydediyoruz ki Adım 7'deki doğrulama ölçülebilsin.
+    override var reasserting: Bool {
+        didSet {
+            NSLog("[DikecVPN] reasserting=\(reasserting) — tünel korunuyor")
+        }
+    }
+
     private func configString(from options: [String: NSObject]?) -> String? {
         if let s = options?["config"] as? String {
             return s
