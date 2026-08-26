@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -99,5 +100,60 @@ func TestReapIdleInvokesCloseCallback(t *testing.T) {
 
 	if closedCount != 1 {
 		t.Fatalf("close callback %d kez çağrıldı, beklenen 1", closedCount)
+	}
+}
+
+// Regression test: concurrent Touch and Release on same handle
+// Tests that the released flag is safely accessed with no data races.
+func TestConcurrentTouchAndRelease(t *testing.T) {
+	l := NewConnLimiter(10, time.Minute)
+	h, _ := l.Acquire(func() {})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Reader goroutine: calls Touch in a loop
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			h.Touch()
+		}
+	}()
+
+	// Writer goroutine: calls Release once
+	go func() {
+		defer wg.Done()
+		h.Release()
+	}()
+
+	wg.Wait()
+
+	// Verify final state: exactly one connection released
+	if l.Active() != 0 {
+		t.Fatalf("After concurrent Touch/Release: Active() = %d, beklenen 0", l.Active())
+	}
+}
+
+// Regression test: multiple concurrent Release calls on same handle
+// Tests that Release is idempotent even under concurrent calls.
+func TestConcurrentReleaseIsExactlyOnce(t *testing.T) {
+	l := NewConnLimiter(10, time.Minute)
+	h, _ := l.Acquire(func() {})
+
+	var wg sync.WaitGroup
+	// Spawn 10 goroutines, all calling Release
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.Release()
+		}()
+	}
+
+	wg.Wait()
+
+	// Verify final state: exactly one connection released, no double-delete
+	if l.Active() != 0 {
+		t.Fatalf("After 10 concurrent Release calls: Active() = %d, beklenen 0", l.Active())
 	}
 }

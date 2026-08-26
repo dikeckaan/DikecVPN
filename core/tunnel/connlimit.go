@@ -3,6 +3,7 @@ package tunnel
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,12 +29,12 @@ type connEntry struct {
 type ConnHandle struct {
 	limiter  *ConnLimiter
 	id       uint64
-	released bool
+	released atomic.Bool
 }
 
 // Touch, bağlantının son kullanım zamanını günceller; idle toplayıcı bunu okur.
 func (h *ConnHandle) Touch() {
-	if h == nil || h.released {
+	if h == nil || h.released.Load() {
 		return
 	}
 	h.limiter.touch(h.id)
@@ -41,10 +42,9 @@ func (h *ConnHandle) Touch() {
 
 // Release, yuvayı serbest bırakır. İdempotenttir.
 func (h *ConnHandle) Release() {
-	if h == nil || h.released {
+	if h == nil || !h.released.CompareAndSwap(false, true) {
 		return
 	}
-	h.released = true
 	h.limiter.release(h.id)
 }
 
