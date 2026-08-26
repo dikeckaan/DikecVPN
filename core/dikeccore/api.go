@@ -8,6 +8,7 @@ package dikeccore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -43,6 +44,12 @@ type statsPayload struct {
 	Restarts            int64  `json:"restarts"`
 }
 
+// ErrStartCancelled, bir Start çağrısı tamamlanmadan bir Stop() (ya da daha
+// yeni bir Start()) araya girdiğinde döner. Bu durumda Start, ayağa
+// kaldırdığı gerçek tüneli kendi kapatır — çağıran hiçbir zaman "running"
+// göremez.
+var ErrStartCancelled = errors.New("dikeccore: başlatma iptal edildi")
+
 var (
 	mu       sync.Mutex
 	sup      *tunnel.Supervisor
@@ -52,6 +59,12 @@ var (
 	wdCancel context.CancelFunc
 	extProbe MemoryProbe
 	screenOn = true
+	// gen, paket düzeyindeki tünel durumunun "sahiplik kuşağı"dır. Start,
+	// s.Start(ctx, cfg) kilit dışında (yavaşça) çalışırken bir Stop() gen'i
+	// artırırsa, Start bunu fark edip az önce ayağa kaldırdığı gerçek
+	// tüneli sızdırmadan kapatır — core/protocol/wireguard/adapter.go'daki
+	// nesil sayacıyla aynı desen.
+	gen uint64
 )
 
 // SetMemoryProbe, platform bellek ölçümünü enjekte eder.
@@ -105,6 +118,11 @@ func Start(cfgJSON string, tunFD int) error {
 	watchdog = memory.NewWatchdog(probe, memory.DefaultThresholds(), s)
 
 	sup = s
+	// Bu Start çağrısının kuşağını damgala. s.Start aşağıda kilit dışında
+	// (yavaş) çalışırken eşzamanlı bir Stop() gen'i artırırsa, bu çağrı
+	// artık geçersizdir ve aşağıdaki kontroller bunu tespit eder.
+	gen++
+	myGen := gen
 	onScreen := screenOn
 	mu.Unlock()
 
@@ -117,8 +135,12 @@ func Start(cfgJSON string, tunFD int) error {
 
 	if err := s.Start(context.Background(), cfg); err != nil {
 		mu.Lock()
-		sup = nil
-		watchdog = nil
+		// Yalnızca hâlâ bu çağrının kuşağındaysak temizle — aksi halde
+		// aradan geçen daha yeni bir Start()'ın durumunu eziyoruz.
+		if gen == myGen {
+			sup = nil
+			watchdog = nil
+		}
 		mu.Unlock()
 		return err
 	}
@@ -137,10 +159,25 @@ func Start(cfgJSON string, tunFD int) error {
 	// edilebilir düzeyde kalırken eşik aşımını yeterince erken yakalar.
 	ctx, cancel := context.WithCancel(context.Background())
 	mu.Lock()
+	if gen != myGen {
+		// Bu Start, s.Start tamamlanmadan önce bir Stop() (ya da daha yeni
+		// bir Start()) tarafından geçersiz kılındı. sup/watchdog artık bize
+		// ait değil — onlara dokunmadan, az önce gerçekten ayağa
+		// kaldırdığımız tüneli burada kapatıyoruz. Aksi halde çağıran
+		// tarafın haberi olmadan arka planda canlı bir tünel kalır.
+		mu.Unlock()
+		cancel()
+		_ = s.Stop()
+		return ErrStartCancelled
+	}
 	wdCancel = cancel
 	w := watchdog
 	mu.Unlock()
-	go w.Run(ctx, 2*time.Second)
+	// Savunma amaçlı nil kontrolü: asıl düzeltme yukarıdaki kuşak
+	// kontrolüdür, bu yalnızca ek bir güvenlik katmanıdır.
+	if w != nil {
+		go w.Run(ctx, 2*time.Second)
+	}
 
 	return nil
 }
@@ -159,6 +196,9 @@ func memoryProbeLocked() memory.Probe {
 // Stop, tüneli kapatır. İdempotenttir.
 func Stop() error {
 	mu.Lock()
+	// Kuşağı ilk iş olarak artır: uçuştaki herhangi bir Start(), s.Start
+	// tamamlandığında bunu görüp kendi yayınladığı durumu geçersiz sayacak.
+	gen++
 	s := sup
 	cancel := wdCancel
 	sup = nil
