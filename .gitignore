@@ -1,0 +1,8 @@
+.DS_Store
+build/
+.dart_tool/
+*.iml
+.idea/
+Pods/
+*.xcuserdatad
+local.properties
