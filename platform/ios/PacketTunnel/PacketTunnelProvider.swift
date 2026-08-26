@@ -1,5 +1,6 @@
 import NetworkExtension
 import Dikeccore
+import Network
 import os
 
 private let logger = Logger(subsystem: "com.kaandikec.dikecvpn", category: "tunnel")
@@ -9,6 +10,15 @@ private let logger = Logger(subsystem: "com.kaandikec.dikecvpn", category: "tunn
 class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private let probe = OSMemoryProbe()
+
+    // Ağ yolu değişimini (Wi-Fi ↔ hücresel) yalnızca GÖZLEMLEMEK için.
+    // reasserting özelliği burada işe yaramaz: NEPacketTunnelProvider'da bu
+    // alanı sistem değil UZANTININ KENDİSİ yazar; hiçbir yerde ona atama
+    // yapılmadığından didSet asla tetiklenmezdi. NWPathMonitor gerçek yol
+    // değişimlerini bildirir (spec Bölüm 6 doğrulamasının — Adım 7 —
+    // ölçebileceği şey budur). Tüneli YENİDEN KURMUYORUZ; yalnızca kaydediyoruz.
+    private let pathMonitor = Network.NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "com.kaandikec.dikecvpn.pathmonitor")
 
     override func startTunnel(options: [String: NSObject]?) async throws {
         guard let configJSON = configString(from: options) else {
@@ -38,9 +48,16 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         logger.info("DikeccoreStart başarılı")
 
         DikeccoreSetScreenState(true)
+
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            self?.logPathChange(path)
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
     }
 
     override func stopTunnel(with reason: NEProviderStopReason) async {
+        pathMonitor.cancel()
+
         var error: NSError?
         DikeccoreStop(&error)
         if let error {
@@ -48,6 +65,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             logger.info("DikeccoreStop başarılı")
         }
+    }
+
+    /// NWPathMonitor'ın her ağ yolu değişiminde çağırdığı işleyici. Tüneli
+    /// YENİDEN KURMUYORUZ; yalnızca gözlemliyoruz ki Adım 7'deki doğrulama
+    /// ölçülebilsin — tünel korunuyor. Yalnızca arayüz TÜRÜ ve durum
+    /// kaydedilir; hiçbir IP adresi, arayüz adı veya yapılandırmadan türetilen
+    /// değer KAYDEDİLMEZ (spec Bölüm 8: sıfır veri toplama).
+    private func logPathChange(_ path: Network.NWPath) {
+        let interfaceType: String
+        if path.usesInterfaceType(.wifi) {
+            interfaceType = "wifi"
+        } else if path.usesInterfaceType(.cellular) {
+            interfaceType = "cellular"
+        } else if path.usesInterfaceType(.wiredEthernet) {
+            interfaceType = "ethernet"
+        } else {
+            interfaceType = "bilinmiyor"
+        }
+        logger.info("[DikecVPN] ağ yolu değişti: arayüz=\(interfaceType, privacy: .public) durum=\(String(describing: path.status), privacy: .public) — tünel korunuyor")
     }
 
     /// Ana uygulama, istatistikleri bu kanaldan okur. IPC koparsa tünel
@@ -79,15 +115,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func wake() {
         DikeccoreSetScreenState(true)
-    }
-
-    /// Sistem, tünelin yeniden değerlendirilmesi gerektiğinde bunu çağırır —
-    /// tipik olarak ağ yolu değiştiğinde. Tüneli YENİDEN KURMUYORUZ; yalnızca
-    /// olayı kaydediyoruz ki Adım 7'deki doğrulama ölçülebilsin.
-    override var reasserting: Bool {
-        didSet {
-            logger.info("[DikecVPN] reasserting=\(self.reasserting, privacy: .public) — tünel korunuyor")
-        }
     }
 
     private func configString(from options: [String: NSObject]?) -> String? {

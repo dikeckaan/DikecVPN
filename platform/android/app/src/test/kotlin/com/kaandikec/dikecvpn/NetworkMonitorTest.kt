@@ -55,4 +55,20 @@ class NetworkMonitorTest {
 
         assertEquals(2, callCount)
     }
+
+    // Takip edilmekte olan ağdan farklı bir ağ için gelen onLost yoksayılmalı:
+    // bu, o an aktif olmayan bir ağın kaybı hakkında yanlışlıkla null bildirip
+    // tüneli koparmamızı önler.
+    @Test
+    fun `takip edilmeyen ag icin kayip yoksayilir`() {
+        var callCount = 0
+        val monitor = NetworkMonitor { callCount++ }
+        val tracked = mock(Network::class.java)
+        val other = mock(Network::class.java)
+
+        monitor.callback.onAvailable(tracked)
+        monitor.callback.onLost(other)
+
+        assertEquals(1, callCount)
+    }
 }
