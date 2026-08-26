@@ -57,9 +57,25 @@ data class TunnelSettings(
                 require(parts.size == 2) {
                     "$field girdisi \"$raw\" CIDR biçiminde olmalı (adres/uzunluk)"
                 }
+                val address = parts[0]
                 val prefix = parts[1].toIntOrNull()
                     ?: throw IllegalArgumentException("$field girdisi \"$raw\" geçersiz prefix taşıyor")
-                Cidr(parts[0], prefix)
+
+                // VpnService.Builder'a ulaşmadan önce prefix'i adres ailesine
+                // göre doğrula: IPv4 için 0-32, IPv6 için 0-128. Bilinmeyen
+                // biçimdeki adresler (ne "." ne ":" içerenler) reddedilir.
+                val maxPrefix = when {
+                    address.contains(":") -> 128
+                    address.contains(".") -> 32
+                    else -> throw IllegalArgumentException(
+                        "$field girdisi \"$raw\" geçerli bir IPv4/IPv6 adresi içermiyor"
+                    )
+                }
+                require(prefix in 0..maxPrefix) {
+                    "$field girdisi \"$raw\" geçersiz prefix taşıyor (0-$maxPrefix aralığında olmalı)"
+                }
+
+                Cidr(address, prefix)
             }
         }
     }

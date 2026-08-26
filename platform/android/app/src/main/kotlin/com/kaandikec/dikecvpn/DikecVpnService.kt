@@ -32,6 +32,12 @@ class DikecVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var screenReceiver: ScreenStateReceiver? = null
 
+    // Dikeccore.start() başarıyla tamamlandığında true olur; stopTunnel()'ın
+    // Dikeccore.stop()'u yalnızca gerçekten başlamış bir çekirdek için ve
+    // yalnızca bir kez çağırmasını sağlar (onRevoke() + onDestroy() ikisi
+    // de stopTunnel()'ı tetikleyebilir).
+    private var tunnelActive = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -39,15 +45,31 @@ class DikecVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                // startForegroundService() ile başlatılan bir servis, sonucu
+                // ne olursa olsun kısa sürede startForeground() çağırmak
+                // zorundadır; aksi halde Android 12+ üzerinde
+                // ForegroundServiceDidNotStartInTimeException oluşur. Bu
+                // yüzden başarısızlık ihtimali olan her adımdan ÖNCE çağrılır.
+                startForeground(NOTIFICATION_ID, buildNotification())
+
                 val cfg = intent.getStringExtra(EXTRA_CONFIG_JSON)
                 if (cfg == null) {
                     Log.e(TAG, "config_json eksik")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
                 startTunnel(cfg)
-                // START_STICKY: sistem süreci öldürürse yeniden başlatsın.
-                return START_STICKY
+                // START_STICKY KULLANILMAZ: sistem süreci öldürüp yeniden
+                // başlatırsa orijinal intent'i (dolayısıyla config_json'ı)
+                // bize geri veremez. config_json WireGuard özel anahtarını
+                // taşır; tasarım (spec Bölüm 5) yapılandırmaların Keystore
+                // destekli şifreli depoda tutulmasını şart koşar ve v0'da
+                // böyle bir depo yoktur. Otomatik yeniden başlamayı kazanmak
+                // için özel anahtarı düz depoya yazmak yanlış bir takas
+                // olur. Şifreli depolama v1.0'da gelince START_STICKY +
+                // config kalıcılığı yeniden ele alınabilir.
+                return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
         }
@@ -58,8 +80,17 @@ class DikecVpnService : VpnService() {
             TunnelSettings.fromJson(configJson)
         } catch (e: IllegalArgumentException) {
             Log.e(TAG, "yapılandırma geçersiz: ${e.message}")
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
+        }
+
+        if (settings.dnsServers.isEmpty()) {
+            // DNS sızıntısı riski: varsayılan rota tünelden geçse bile DNS
+            // sorguları tünel dışındaki sistem çözümleyicisine düşebilir.
+            // Tam DNS ele alımı v1.0 işi; burada yalnızca görünür kılıyoruz,
+            // reddetmiyoruz.
+            Log.w(TAG, "yapılandırmada dns sunucusu yok — DNS sorguları tünel dışına sızabilir")
         }
 
         val builder = Builder()
@@ -67,9 +98,18 @@ class DikecVpnService : VpnService() {
             .setMtu(settings.mtu)
             .setBlocking(false)
 
-        settings.addresses.forEach { builder.addAddress(it.address, it.prefixLength) }
-        settings.routes.forEach { builder.addRoute(it.address, it.prefixLength) }
-        settings.dnsServers.forEach { builder.addDnsServer(it) }
+        try {
+            settings.addresses.forEach { builder.addAddress(it.address, it.prefixLength) }
+            settings.routes.forEach { builder.addRoute(it.address, it.prefixLength) }
+            settings.dnsServers.forEach { builder.addDnsServer(it) }
+        } catch (e: IllegalArgumentException) {
+            // Savunma derinliği: TunnelSettings ayrıştırıcısının kaçırdığı
+            // bir şeyi VpnService.Builder kendi doğrulamasıyla yakalayabilir.
+            Log.e(TAG, "ağ ayarları VpnService.Builder tarafından reddedildi: ${e.message}")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Tünel trafiğini "ölçülü" saymayarak sistemin gereksiz
@@ -81,18 +121,18 @@ class DikecVpnService : VpnService() {
             builder.establish()
         } catch (e: Exception) {
             Log.e(TAG, "tun arayüzü kurulamadı", e)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
 
         if (fd == null) {
             Log.e(TAG, "establish() null döndü — VPN izni verilmemiş olabilir")
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
         tunInterface = fd
-
-        startForeground(NOTIFICATION_ID, buildNotification())
 
         try {
             // FD'nin sahibi biziz; çekirdek onu kapatmaz. Bu, kontrollü
@@ -103,6 +143,7 @@ class DikecVpnService : VpnService() {
             stopTunnel()
             return
         }
+        tunnelActive = true
 
         screenReceiver = ScreenStateReceiver().also { it.register(this) }
     }
@@ -111,10 +152,13 @@ class DikecVpnService : VpnService() {
         screenReceiver?.unregister(this)
         screenReceiver = null
 
-        try {
-            Dikeccore.stop()
-        } catch (e: Exception) {
-            Log.e(TAG, "çekirdek durdurulurken hata", e)
+        if (tunnelActive) {
+            tunnelActive = false
+            try {
+                Dikeccore.stop()
+            } catch (e: Exception) {
+                Log.e(TAG, "çekirdek durdurulurken hata", e)
+            }
         }
 
         tunInterface?.close()

@@ -70,4 +70,33 @@ class TunnelSettingsTest {
             TunnelSettings.fromJson(json)
         }
     }
+
+    @Test
+    fun `ipv4 icin gecersiz prefix araligi hata firlatir`() {
+        val json = """{"kind":"wireguard","config":{"addresses":["10.0.0.2/999"],
+            "peers":[{"allowed_ips":["0.0.0.0/0"]}]}}"""
+        assertThrows(IllegalArgumentException::class.java) {
+            TunnelSettings.fromJson(json)
+        }
+    }
+
+    @Test
+    fun `ipv6 adresini gecerli prefixle kabul eder`() {
+        val json = """{"kind":"wireguard","config":{"addresses":["fd00::2/128"],
+            "peers":[{"allowed_ips":["::/0"]}]}}"""
+        val s = TunnelSettings.fromJson(json)
+        assertEquals("fd00::2", s.addresses[0].address)
+        assertEquals(128, s.addresses[0].prefixLength)
+        assertEquals("::", s.routes[0].address)
+        assertEquals(0, s.routes[0].prefixLength)
+    }
+
+    @Test
+    fun `ip olmayan adres icin hata firlatir`() {
+        val json = """{"kind":"wireguard","config":{"addresses":["not-an-ip/64"],
+            "peers":[{"allowed_ips":["0.0.0.0/0"]}]}}"""
+        assertThrows(IllegalArgumentException::class.java) {
+            TunnelSettings.fromJson(json)
+        }
+    }
 }

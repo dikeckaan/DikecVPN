@@ -9,7 +9,12 @@ android {
 
     defaultConfig {
         applicationId = "com.kaandikec.dikecvpn"
-        minSdk = 24
+        // minSdk 26 (Oreo): Notification.Builder(Context, String) (kanallı
+        // bildirim kurucusu) API 26'dan önce yoktur ve DikecVpnService bunu
+        // koşulsuz çağırır. foregroundServiceType="specialUse" de zaten
+        // modern Android varsayıyor; AndroidX'i yalnızca NotificationCompat
+        // için eklemek bu v0 kabuğu için gereksiz ağırlık olurdu.
+        minSdk = 26
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
