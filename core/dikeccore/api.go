@@ -216,6 +216,12 @@ func Stop() error {
 }
 
 // StatsJSON, mevcut durumu JSON olarak döner. Her koşulda geçerli JSON üretir.
+//
+// s.Running() ayrıca kontrol edilir: doRestart kalıcı olarak başarısız
+// olursa s.adapter nil ve s.running false kalır, ama sup paket değişkeni
+// hâlâ dolu olabilir. Yalnızca sup != nil'e bakmak, ölü bir tüneli sonsuza
+// dek "running" olarak bildirir — spec Bölüm 4'ün tam tersi: kullanıcı kısa
+// bir takılma yerine hiçbir şey görmez, kabuk ise bağlı olduklarını sanır.
 func StatsJSON() string {
 	mu.Lock()
 	s := sup
@@ -223,13 +229,13 @@ func StatsJSON() string {
 
 	p := statsPayload{State: "stopped"}
 	if s != nil {
-		st := s.Stats()
-		p = statsPayload{
-			State:               "running",
-			RxBytes:             st.RxBytes,
-			TxBytes:             st.TxBytes,
-			LastHandshakeUnixMs: st.LastHandshakeUnixMs,
-			Restarts:            s.Restarts(),
+		p.Restarts = s.Restarts()
+		if s.Running() {
+			st := s.Stats()
+			p.State = "running"
+			p.RxBytes = st.RxBytes
+			p.TxBytes = st.TxBytes
+			p.LastHandshakeUnixMs = st.LastHandshakeUnixMs
 		}
 	}
 

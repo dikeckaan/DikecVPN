@@ -104,6 +104,17 @@ func (s *Supervisor) Stats() protocol.Stats {
 // Cihazda kalır, dışarı gönderilmez (spec Bölüm 8).
 func (s *Supervisor) Restarts() int64 { return s.restarts.Load() }
 
+// Running, tünelin gerçekten çalışıp çalışmadığını döner. Başarısız bir
+// yeniden doğuştan sonra s.adapter nil ve s.running false kalır; dikeccore
+// bunu, ölü bir tüneli kabuğa "running" olarak bildirmemek için kullanır
+// (spec Bölüm 4 — kullanıcı kısa bir takılma görmeli, sonsuz bir yalan
+// "bağlı" durumu değil).
+func (s *Supervisor) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running
+}
+
 // --- memory.Handler uygulaması ---
 
 // OnReclaim, en ucuz müdahaledir: boş heap'i OS'a iade et, idle bağlantıları kes.
