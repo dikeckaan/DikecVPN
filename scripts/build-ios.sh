@@ -2,7 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/../core"
 
-go install golang.org/x/mobile/cmd/gomobile@latest
+# @latest yerine core/go.mod'da zaten çözümlenmiş olan golang.org/x/mobile
+# sürümüne sabitlendi (spec Bölüm 9: bağımlılıklar pinlenir, yükseltmeler
+# kapıdan geçirilir). @latest, xcframework'ü derleyen makineye ve güne göre
+# farklı bir gomobile sürümü çeker — reprodüklenebilir olmayan bir çıktı
+# üretir. Sürümü güncellerken önce core/go.mod'daki golang.org/x/mobile
+# satırını güncelleyip burayı ona göre eşitleyin.
+GOMOBILE_VERSION="v0.0.0-20260821190718-4776eadac327"
+go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
 gomobile init
 
 OUT="../platform/ios/Frameworks"
