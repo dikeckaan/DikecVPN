@@ -235,6 +235,11 @@ func TestSoakMemoryStaysFlat(t *testing.T) {
 	}
 	time.Sleep(warmup)
 
+	// baseline, örnekleme döngüsü başlamadan hemen önceki kümülatif
+	// başarı sayacıdır — ilk çeyreğin artışını hesaplamak için gereken
+	// "önceki" referans noktası budur (aşağıdaki quartileDelta'ya bak).
+	baseline := success.Load()
+
 	var samples []int64
 	var reqSamples []int64
 	sampleInterval := 30 * time.Second
@@ -276,12 +281,34 @@ func TestSoakMemoryStaysFlat(t *testing.T) {
 
 	finalSuccess := success.Load()
 	finalBytes := bytesTotal.Load()
-	reqFirst := avg(reqSamples[:q])
-	reqLast := avg(reqSamples[len(reqSamples)-q:])
 
-	t.Logf("örnek sayısı=%d ilk=%.1fMB son=%.1fMB tepe=%.1fMB artış=%.1f%% başarılı_istek=%d aktarılan=%.1fMB",
+	// Her çeyrekte KÜMÜLATİF ARTIŞI (delta) hesapla — kümülatif sayacın
+	// kendi ortalamasını karşılaştırmak (önceki yaklaşım) mantıksal olarak
+	// boştu: azalmayan bir dizide son çeyrek ortalaması neredeyse her
+	// zaman ilk çeyrek ortalamasından büyüktür, trafik bir çeyrek boyunca
+	// TAMAMEN dursa bile (ör. ilk dakika yoğun trafik, sonrası ölü tünel
+	// — toplam sayaç yüksek kalır ama ikinci çeyrekten sonra hiç artmaz).
+	// Asıl önemli miktar, bir PENCERE SIRASINDA kaydedilen artıştır.
+	quartileDelta := func(start, end int) int64 {
+		from := baseline
+		if start > 0 {
+			from = reqSamples[start-1]
+		}
+		return reqSamples[end-1] - from
+	}
+	quartileDeltas := make([]int64, 4)
+	for i := 0; i < 4; i++ {
+		start := i * q
+		end := start + q
+		if i == 3 {
+			end = len(reqSamples)
+		}
+		quartileDeltas[i] = quartileDelta(start, end)
+	}
+
+	t.Logf("örnek sayısı=%d ilk=%.1fMB son=%.1fMB tepe=%.1fMB artış=%.1f%% başarılı_istek=%d aktarılan=%.1fMB çeyrek_artışları=%v",
 		len(samples), first/(1<<20), last/(1<<20), float64(peak)/(1<<20), growthPct,
-		finalSuccess, float64(finalBytes)/(1<<20))
+		finalSuccess, float64(finalBytes)/(1<<20), quartileDeltas)
 
 	// Trafik canlılık denetimi — GROWTH/PEAK KONTROLLERİNDEN ÖNCE.
 	// Tünel ölürse trafik üreticisi sonsuza dek hata alıp 500ms uyur;
@@ -298,12 +325,16 @@ func TestSoakMemoryStaysFlat(t *testing.T) {
 			"tünel canlı değil, bellek eğrisi düz görünse bile bu koşu geçersiz",
 			finalSuccess, duration, minSuccess)
 	}
-	// Sayaç ilk çeyrekten son çeyreğe kesinlikle artmalı; aksi halde
-	// trafik koşunun bir yerinde durmuş ama toplam eşiği yine de
-	// aşılmış olabilir (ör. ilk dakika yoğun trafik, sonrası ölü tünel).
-	if reqLast <= reqFirst {
-		t.Fatalf("başarılı istek sayısı ilerlemedi (ilk çeyrek ort=%.1f, son çeyrek ort=%.1f) — "+
-			"trafik akışı koşunun bir yerinde durmuş olabilir", reqFirst, reqLast)
+	// Toplam eşik aşılmış olsa bile, dört çeyreğin HERHANGİ BİRİNDE
+	// (yalnızca sonuncusunda değil) sıfır yeni başarılı istek varsa tünel
+	// o çeyrekte ölmüş demektir. Bilinçli olarak bir HIZ eşiği DEĞİL:
+	// 24 saatlik bir koşuda hız meşru şekilde dalgalanabilir; "sıfır
+	// ilerleme" belirsizlik taşımaz, "yavaş ilerleme" taşır.
+	for i, d := range quartileDeltas {
+		if d == 0 {
+			t.Fatalf("çeyrek %d/4'te hiç yeni başarılı istek yok (çeyrek artışları=%v) — "+
+				"trafik akışı koşunun bir yerinde durmuş olabilir", i+1, quartileDeltas)
+		}
 	}
 
 	if growthPct > maxGrowthPct {
