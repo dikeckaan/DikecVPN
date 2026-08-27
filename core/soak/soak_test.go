@@ -17,6 +17,7 @@ import (
 	"os"
 	"runtime/metrics"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,7 +200,15 @@ func TestSoakMemoryStaysFlat(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	// Trafik üreticisi: sürekli indirme.
+	// success ve bytesTotal, örnekleme döngüsüyle eşzamanlı okunur —
+	// atomic olmaları şart.
+	var success atomic.Int64
+	var bytesTotal atomic.Int64
+
+	// Trafik üreticisi: sürekli indirme. Hata durumunda sonsuza dek 500ms
+	// uyuyup devam eder — bu yüzden aşağıdaki canlılık denetimi şart:
+	// tünel ölse bile bu döngü asla durmaz, yalnızca sayaçlar ilerlemeyi
+	// bırakır.
 	go func() {
 		for {
 			select {
@@ -212,8 +221,10 @@ func TestSoakMemoryStaysFlat(t *testing.T) {
 				time.Sleep(500 * time.Millisecond)
 				continue
 			}
-			io.Copy(io.Discard, resp.Body)
+			n, _ := io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+			success.Add(1)
+			bytesTotal.Add(n)
 		}
 	}()
 
@@ -225,12 +236,14 @@ func TestSoakMemoryStaysFlat(t *testing.T) {
 	time.Sleep(warmup)
 
 	var samples []int64
+	var reqSamples []int64
 	sampleInterval := 30 * time.Second
 	deadline := time.Now().Add(duration)
 
 	for time.Now().Before(deadline) {
 		time.Sleep(sampleInterval)
 		samples = append(samples, inUseBytes())
+		reqSamples = append(reqSamples, success.Load())
 	}
 
 	if len(samples) < 4 {
@@ -261,14 +274,43 @@ func TestSoakMemoryStaysFlat(t *testing.T) {
 		}
 	}
 
-	t.Logf("örnek sayısı=%d ilk=%.1fMB son=%.1fMB tepe=%.1fMB artış=%.1f%%",
-		len(samples), first/(1<<20), last/(1<<20), float64(peak)/(1<<20), growthPct)
+	finalSuccess := success.Load()
+	finalBytes := bytesTotal.Load()
+	reqFirst := avg(reqSamples[:q])
+	reqLast := avg(reqSamples[len(reqSamples)-q:])
+
+	t.Logf("örnek sayısı=%d ilk=%.1fMB son=%.1fMB tepe=%.1fMB artış=%.1f%% başarılı_istek=%d aktarılan=%.1fMB",
+		len(samples), first/(1<<20), last/(1<<20), float64(peak)/(1<<20), growthPct,
+		finalSuccess, float64(finalBytes)/(1<<20))
+
+	// Trafik canlılık denetimi — GROWTH/PEAK KONTROLLERİNDEN ÖNCE.
+	// Tünel ölürse trafik üreticisi sonsuza dek hata alıp 500ms uyur;
+	// bellek eğrisi bu durumda da düz kalır ve aşağıdaki denetimler
+	// olmadan test yanlışlıkla GEÇTİ raporlar. Süreye göre ölçeklenen bir
+	// alt sınır kullanılır ki tek bir süre değerine göre sabitlenmiş bir
+	// sayı, farklı SOAK_DURATION değerlerinde anlamsızlaşmasın.
+	minSuccess := int64(duration / (10 * time.Second))
+	if minSuccess < 1 {
+		minSuccess = 1
+	}
+	if finalSuccess < minSuccess {
+		t.Fatalf("yalnızca %d başarılı istek tamamlandı (süre=%s için en az %d bekleniyordu) — "+
+			"tünel canlı değil, bellek eğrisi düz görünse bile bu koşu geçersiz",
+			finalSuccess, duration, minSuccess)
+	}
+	// Sayaç ilk çeyrekten son çeyreğe kesinlikle artmalı; aksi halde
+	// trafik koşunun bir yerinde durmuş ama toplam eşiği yine de
+	// aşılmış olabilir (ör. ilk dakika yoğun trafik, sonrası ölü tünel).
+	if reqLast <= reqFirst {
+		t.Fatalf("başarılı istek sayısı ilerlemedi (ilk çeyrek ort=%.1f, son çeyrek ort=%.1f) — "+
+			"trafik akışı koşunun bir yerinde durmuş olabilir", reqFirst, reqLast)
+	}
 
 	if growthPct > maxGrowthPct {
 		t.Fatalf("bellek %.1f%% büyüdü, üst sınır %.1f%% — sızıntı şüphesi",
 			growthPct, maxGrowthPct)
 	}
-	if peak > memory.DefaultLimitBytes {
+	if peak >= memory.DefaultLimitBytes {
 		t.Fatalf("tepe bellek %.1fMB, bütçe %.1fMB",
 			float64(peak)/(1<<20), float64(memory.DefaultLimitBytes)/(1<<20))
 	}
