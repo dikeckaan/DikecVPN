@@ -13,6 +13,12 @@ import (
 // ErrAlreadyRunning, çalışan bir supervisor yeniden başlatılmaya çalışılınca döner.
 var ErrAlreadyRunning = errors.New("tunnel: supervisor zaten çalışıyor")
 
+// ErrStartCancelled, bir Start çağrısı tamamlanmadan bir Stop() (ya da daha
+// yeni bir Start()) araya girdiğinde döner. Çağıran bunu gerçek bir kurulum
+// hatasından ayırt edebilir. Aynı desen core/protocol/wireguard/adapter.go
+// ve core/dikeccore/api.go'da da kullanılır.
+var ErrStartCancelled = errors.New("tunnel: başlatma iptal edildi")
+
 // Supervisor, tek bir tünelin yaşam döngüsünü yönetir ve memory.Handler'ı
 // uygulayarak spec Bölüm 4'ün Katman 3 davranışını sağlar.
 //
@@ -27,8 +33,24 @@ type Supervisor struct {
 	limiter    *ConnLimiter
 	newAdapter func(kind string) (protocol.Adapter, error)
 
+	// gen, Start/Stop çiftinin "sahiplik kuşağı"dır. Start, kilit dışında
+	// (yavaşça) çalışan a.Start(ctx, cfg) sırasında bir Stop() (ya da daha
+	// yeni bir Start()) araya girip gen'i artırırsa, kendi kuşağının artık
+	// güncel olmadığını görür ve az önce ayağa kaldırdığı adaptörü
+	// yayınlamadan kapatır. core/protocol/wireguard/adapter.go ve
+	// core/dikeccore/api.go'daki nesil sayaçlarıyla aynı desendir.
+	gen uint64
+
 	restarting atomic.Bool
 	restarts   atomic.Int64
+
+	// restartDone, uçuştaki bir doRestart çağrısının bittiğini haber verir.
+	// OnRestart, goroutine'i başlatmadan ÖNCE (kilit altında) bu kanalı
+	// oluşturur ve doRestart bitişte kapatır. Stop() bunu bekleyerek, bir
+	// yeniden doğuş TunFD'ye (a.Start ile) hâlâ dokunabilecekken "durduruldu"
+	// diye dönmez — aksi hâlde kabuk tanıtıcıyı kapatırken doRestart onu
+	// Dup etmeye çalışabilir (spec Bölüm 4, kritik bulgu).
+	restartDone chan struct{}
 }
 
 func NewSupervisor(l *ConnLimiter) *Supervisor {
@@ -53,6 +75,11 @@ func (s *Supervisor) Start(ctx context.Context, cfg protocol.Config) error {
 		return ErrAlreadyRunning
 	}
 	factory := s.newAdapter
+	// Bu Start'ın kuşağını kaydet: kilit dışındayken (a.Start çalışırken)
+	// araya giren bir Stop() ya da başka bir Start() gen'i artırır, biz de
+	// yayınlama anında bunu fark ederiz.
+	s.gen++
+	myGen := s.gen
 	s.mu.Unlock()
 
 	a, err := factory(cfg.Kind)
@@ -64,6 +91,15 @@ func (s *Supervisor) Start(ctx context.Context, cfg protocol.Config) error {
 	}
 
 	s.mu.Lock()
+	if s.gen != myGen {
+		// Start tamamlanmadan Stop (ya da başka bir Start) araya girdi. Az
+		// önce ayağa kaldırdığımız adaptörü ASLA yayınlama — sessizce kapat
+		// ve iptal edildiğini bildir. Aksi hâlde çağıran "durduruldu"
+		// sanırken tünel arka planda canlı kalır.
+		s.mu.Unlock()
+		_ = a.Stop()
+		return ErrStartCancelled
+	}
 	s.adapter = a
 	s.cfg = cfg
 	s.running = true
@@ -72,12 +108,29 @@ func (s *Supervisor) Start(ctx context.Context, cfg protocol.Config) error {
 }
 
 // Stop, tüneli kapatır ve sonraki yeniden doğuşları engeller. İdempotenttir.
+//
+// Uçuşta bir doRestart varsa (restartDone != nil) onun bitmesini bekler:
+// doRestart, eski adaptörü zaten kilit dışında bırakmış olabilir ve
+// TunFD'yi Dup etmek üzere a.Start çağırmak üzeredir. Bu bitmeden dönersek
+// kabuk "tünel kapandı" bildirimini kullanıcıya gösterip tanıtıcıyı
+// kapatabilir; doRestart de artık kapalı bir tanıtıcıyı Dup etmeye
+// çalışır (Android'de panik/hata, iOS'ta ise "durdu" dendikten SONRA yeni
+// bir el sıkışma başlayabilir). Bekleme sınırsız değildir: doRestart her
+// çıkış yolunda (başarı/hata/iptal) restartDone'u kapatmayı garanti eder.
 func (s *Supervisor) Stop() error {
 	s.mu.Lock()
+	// Kuşağı koşulsuz artır: hâlâ devam eden (henüz yayınlanmamış) bir
+	// Start varsa onu geçersiz kılar; bkz. Start'taki gen kontrolü.
+	s.gen++
 	a := s.adapter
 	s.adapter = nil
 	s.running = false
+	restartDone := s.restartDone
 	s.mu.Unlock()
+
+	if restartDone != nil {
+		<-restartDone
+	}
 
 	if a == nil {
 		return nil
@@ -149,11 +202,28 @@ func (s *Supervisor) OnRestart() {
 	if !s.restarting.CompareAndSwap(false, true) {
 		return
 	}
-	go s.doRestart()
+
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.restartDone = done
+	s.mu.Unlock()
+
+	go s.doRestart(done)
 }
 
-func (s *Supervisor) doRestart() {
+func (s *Supervisor) doRestart(done chan struct{}) {
+	// Kapanış sırası: önce restarting bayrağını indir (yeni bir OnRestart
+	// tetiklenebilsin), sonra done'u kapat (Stop()'u bekletiyorsa serbest
+	// bırak). ResumeAccept ise HER çıkış yolunda (başarı/hata/iptal)
+	// çalışmalı — aksi hâlde OnPauseAccept ile duraklatılan limiter, bu
+	// yeniden doğuş başarısız olursa sonsuza dek duraklamış kalır.
+	defer close(done)
 	defer s.restarting.Store(false)
+	defer func() {
+		if s.limiter != nil {
+			s.limiter.ResumeAccept()
+		}
+	}()
 
 	s.mu.Lock()
 	old := s.adapter
@@ -205,7 +275,6 @@ func (s *Supervisor) doRestart() {
 	s.mu.Unlock()
 
 	s.restarts.Add(1)
-	if s.limiter != nil {
-		s.limiter.ResumeAccept()
-	}
+	// ResumeAccept, yukarıdaki defer tarafından zaten çağrılacak; burada
+	// tekrar etmiyoruz.
 }

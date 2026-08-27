@@ -236,6 +236,146 @@ func TestOnReclaimReapsIdleConnections(t *testing.T) {
 	}
 }
 
+// TestStopWaitsForInFlightRestart, madde A'nın regresyon testidir: bir
+// doRestart, eski adaptörü zaten temizleyip (s.adapter == nil) yeni adaptörün
+// a.Start çağrısında bloklanmışken Stop() çağrılırsa, Stop() bu çağrı
+// TunFD'ye dokunmayı bitirene kadar dönmemelidir. Eski kodda Stop(), adapter
+// nil olduğu için hemen "nil" döner — bu test o davranışa karşı kırmızı
+// başlar.
+func TestStopWaitsForInFlightRestart(t *testing.T) {
+	s, fa, _ := newTestSupervisor()
+	if err := s.Start(context.Background(), protocol.Config{Kind: "fake", TunFD: 42}); err != nil {
+		t.Fatalf("Start hata verdi: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fa.setOnStart(func(n int) {
+		if n == 2 {
+			close(entered)
+			<-release
+		}
+	})
+
+	s.OnRestart()
+	<-entered // doRestart artık a.Start içinde bloklu; s.adapter zaten nil.
+
+	stopReturned := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopReturned)
+	}()
+
+	select {
+	case <-stopReturned:
+		t.Fatal("Stop() döndü ama yeniden doğuş hâlâ TunFD'ye dokunuyordu (a.Start bloklu)")
+	case <-time.After(50 * time.Millisecond):
+		// Beklenen: Stop() hâlâ bekliyor.
+	}
+
+	close(release) // doRestart'ın bloklu a.Start çağrısını tamamlamasına izin ver.
+
+	select {
+	case <-stopReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop() zaman aşımına uğradı — yeniden doğuş asla bitmedi mi?")
+	}
+
+	if s.Running() {
+		t.Fatal("Stop() sonrası tünel hâlâ çalışıyor görünüyor")
+	}
+	if s.Adapter() != nil {
+		t.Fatal("Stop() sonrası arka planda canlı bir adaptör kaldı")
+	}
+}
+
+// TestStopWinsOverSlowStart, madde B'nin regresyon testidir: Start() kilit
+// dışında (a.Start içinde) bloklanmışken Stop() çağrılırsa, Stop() kazanmalı
+// — Start ErrStartCancelled ile dönmeli ve kendi kaldırdığı adaptörü
+// yayınlamadan durdurmalıdır. Eski kodda Start, kilidi bıraktıktan sonra
+// hiçbir kuşak kontrolü yapmadan adapter/running'i koşulsuz yayınlar.
+func TestStopWinsOverSlowStart(t *testing.T) {
+	s, fa, _ := newTestSupervisor()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fa.setOnStart(func(n int) {
+		if n == 1 {
+			close(entered)
+			<-release
+		}
+	})
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- s.Start(context.Background(), protocol.Config{Kind: "fake", TunFD: 7})
+	}()
+
+	<-entered // Start şu an a.Start içinde bloklu; henüz yayınlanmadı.
+
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop hata verdi: %v", err)
+	}
+
+	close(release) // Start'ın bloklu a.Start çağrısını serbest bırak.
+
+	select {
+	case err := <-startErrCh:
+		if !errors.Is(err, ErrStartCancelled) {
+			t.Fatalf("Start err = %v, beklenen ErrStartCancelled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start() zaman aşımına uğradı")
+	}
+
+	if s.Running() {
+		t.Fatal("Stop() sonrası tünel hâlâ çalışıyor görünüyor")
+	}
+	if s.Adapter() != nil {
+		t.Fatal("iptal edilen Start sonrası arka planda canlı bir adaptör kaldı")
+	}
+	if _, stop := fa.counts(); stop != 1 {
+		t.Fatalf("iptal edilen Start'ın adaptörü durdurulmadı (Stop çağrı sayısı=%d)", stop)
+	}
+}
+
+// TestDoRestartResumesAcceptOnFailure, madde D1'in regresyon testidir:
+// doRestart'ın başarısız Start yolu, ResumeAccept'i atlamamalıdır — aksi
+// hâlde OnPauseAccept ile duraklatılan limiter sonsuza dek duraklamış kalır.
+func TestDoRestartResumesAcceptOnFailure(t *testing.T) {
+	s, fa, l := newTestSupervisor()
+	if err := s.Start(context.Background(), protocol.Config{Kind: "fake", TunFD: 42}); err != nil {
+		t.Fatalf("Start hata verdi: %v", err)
+	}
+
+	// Watchdog'un LevelRestart'a doğrudan atlarken yaptığı gibi: önce kabul
+	// duraklatılır, sonra yeniden doğuş tetiklenir.
+	s.OnPauseAccept()
+	if _, err := l.Acquire(func() {}); !errors.Is(err, ErrAcceptPaused) {
+		t.Fatalf("err = %v, beklenen ErrAcceptPaused", err)
+	}
+
+	fa.mu.Lock()
+	fa.startErr = errors.New("yeniden doğuşta kasıtlı hata")
+	fa.mu.Unlock()
+
+	s.OnRestart()
+
+	// doRestart'ın bitmesini bekle: running false olur (başarısız kalıcı
+	// yeniden doğuş).
+	deadline := time.Now().Add(3 * time.Second)
+	for s.Running() {
+		if time.Now().After(deadline) {
+			t.Fatal("doRestart zaman aşımına uğradı")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if _, err := l.Acquire(func() {}); err != nil {
+		t.Fatalf("başarısız yeniden doğuş sonrası Acquire hâlâ duraklatılmış: %v", err)
+	}
+}
+
 func TestStopPreventsFurtherRestarts(t *testing.T) {
 	s, fa, _ := newTestSupervisor()
 	s.Start(context.Background(), protocol.Config{Kind: "fake", TunFD: 42})
