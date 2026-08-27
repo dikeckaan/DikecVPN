@@ -131,6 +131,7 @@ enum TunnelError: Error {
     case tunnelDescriptorNotFound
     case noUsableAddress(field: String)
     case invalidPrefix(String)
+    case ipv6NotSupported(field: String, entry: String)
 }
 
 extension TunnelError: LocalizedError {
@@ -144,6 +145,8 @@ extension TunnelError: LocalizedError {
             return "\(field) alanındaki hiçbir girdi kullanılabilir bir IPv4 adresi üretmedi."
         case .invalidPrefix(let raw):
             return "\"\(raw)\" geçersiz bir prefix uzunluğu içeriyor (0-32 aralığında olmalı)."
+        case .ipv6NotSupported(let field, let entry):
+            return "\(field) alanındaki \"\(entry)\" bir IPv6 girdisi: bu sürümde IPv6 yönlendirmesi desteklenmiyor ve bu yapılandırma güvenli biçimde uygulanamaz."
         }
     }
 }

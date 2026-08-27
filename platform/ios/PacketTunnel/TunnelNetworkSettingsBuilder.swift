@@ -26,7 +26,16 @@ enum TunnelNetworkSettingsBuilder {
             let parts = cidr.split(separator: "/")
             guard parts.count == 2 else { continue }
             let addr = String(parts[0])
-            guard addr.contains(".") else { continue } // v0: yalnızca IPv4, IPv6 atlanır
+            // v0: yalnızca IPv4 desteklenir (IPv6 yönlendirmesi v1.0 işi).
+            // Bir IPv6 girdisini burada sessizce atlamak "bağlandı" derken
+            // aslında hiç yapılandırılmamış bir arayüz bırakır — addresses
+            // için bu, tam bir arıza demektir (aşağıdaki ipv4Addresses boş
+            // kalır ve zaten .noUsableAddress fırlatılır), ama yine de erken
+            // ve açık bir hata çağıranın kafa karışıklığını önler.
+            guard !addr.contains(":") else {
+                throw TunnelError.ipv6NotSupported(field: "addresses", entry: cidr)
+            }
+            guard addr.contains(".") else { continue }
 
             // Prefix, biçimce IPv4 CIDR'a benziyorsa artık sessizce atlanmaz:
             // sayısal değilse ya da 0-32 aralığı dışındaysa yapılandırma
@@ -59,6 +68,16 @@ enum TunnelNetworkSettingsBuilder {
                     let parts = allowed.split(separator: "/")
                     guard parts.count == 2 else { continue }
                     let addr = String(parts[0])
+                    // v0: yalnızca IPv4 desteklenir. "0.0.0.0/0", "::/0"
+                    // standart tam-tünel çiftinde ::/0'ı burada sessizce
+                    // atlamak, kullanıcı "her şey tünelden geçiyor" sanırken
+                    // IPv6 trafiğinin fiziksel arayüzden sızmasına yol açar
+                    // (spec Bölüm 3/6: sessiz bozulma, açık hatadan kötüdür).
+                    // IPv6 desteği v1.0 işidir; burada IPv4-only kararı
+                    // sessizce değil, açıkça reddederek uygulanır.
+                    guard !addr.contains(":") else {
+                        throw TunnelError.ipv6NotSupported(field: "peers[].allowed_ips", entry: allowed)
+                    }
                     guard addr.contains(".") else { continue }
                     guard let prefix = Int(parts[1]), (0...32).contains(prefix) else {
                         throw TunnelError.invalidPrefix(allowed)
