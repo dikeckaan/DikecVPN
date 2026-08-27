@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Gecelik soak: her gün 02:00 UTC
+    - cron: "0 2 * * *"
+
+jobs:
+  go:
+    name: Go çekirdeği
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Vet
+        working-directory: core
+        run: go vet ./...
+
+      - name: Birim ve entegrasyon testleri
+        working-directory: core
+        run: go test ./... -race -timeout 5m -count=1
+
+      - name: Uçtan uca testler
+        working-directory: core
+        run: go test ./protocol/wireguard/ -run 'TestWireGuardEndToEndCarriesTraffic|TestStopClosesTunnelAndZeroesStats' -race -timeout 5m -count=1
+
+  macos:
+    name: Go çekirdeği (macOS/darwin tun)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      # tun_darwin.go ve tun_darwin_test.go yalnızca darwin/ios etiketiyle
+      # derlenir; ubuntu-latest'te hiç derlenmezler. Kritik bulgu 1'in
+      # (Stop() platformun tun fd'sini kapatıyordu) regresyon koruması bu
+      # bacak olmadan hiçbir CI'da çalışmaz.
+      - name: Vet (darwin)
+        working-directory: core
+        run: go vet ./...
+
+      - name: Darwin tun testleri
+        working-directory: core
+        run: go test ./protocol/wireguard/ -race -timeout 5m -count=1
+
+  soak:
+    name: Gecelik soak (1 saat)
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Soak
+        working-directory: core
+        env:
+          SOAK_DURATION: 1h
+          SOAK_MAX_GROWTH_PCT: 15
+        run: go test -tags soak ./soak/ -v -timeout 80m
+
+  android:
+    name: Android kabuğu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: AAR derle
+        run: ./scripts/build-android.sh
+
+      - name: Kotlin birim testleri
+        working-directory: platform/android
+        run: ./gradlew :app:testDebugUnitTest
